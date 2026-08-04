@@ -1,0 +1,247 @@
+/* Kobramusic stylesheet.  Colours come from the active theme via
+   App.get_css_variables(), so switching themes never touches a widget. */
+
+Screen {
+    background: $tm-background;
+    color: $tm-foreground;
+    layers: base overlay notifications;
+}
+
+#body {
+    height: 1fr;
+    border-top: solid $tm-border;
+}
+
+#sidebar {
+    width: 1fr;
+    height: 1;
+    background: $tm-surface;
+    padding: 0 1;
+    overflow-x: hidden;
+}
+
+#sidebar.hidden { display: none; }
+
+Sidebar Button.nav-item {
+    background: $tm-surface;
+    color: $tm-muted;
+    border: none;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    padding: 0 1;
+    content-align: center middle;
+}
+
+Sidebar Button.nav-item:hover,
+Sidebar Button.nav-item:focus {
+    background: $tm-panel;
+    color: $tm-foreground;
+}
+
+Sidebar Button.nav-item.active {
+    background: $tm-panel;
+    color: $tm-primary;
+    text-style: bold;
+}
+
+#content {
+    width: 1fr;
+    background: $tm-background;
+    padding: 0 1;
+}
+
+#right-dock {
+    width: 38;
+    background: $tm-surface;
+    border-left: solid $tm-border;
+}
+
+#right-dock.hidden { display: none; }
+
+.view-title {
+    color: $tm-primary;
+    text-style: bold;
+    padding: 1 0 0 1;
+}
+
+.section-header {
+    color: $tm-accent;
+    text-style: bold;
+    padding: 1 0 0 1;
+}
+
+.muted { color: $tm-muted; }
+.subtle { color: $tm-subtle; }
+.error { color: $tm-error; }
+.success { color: $tm-success; }
+.warning { color: $tm-warning; }
+
+DataTable {
+    background: $tm-background;
+    color: $tm-foreground;
+    height: 1fr;
+}
+
+#home-suggested, #home-trending {
+    height: auto;
+    max-height: 100000;
+    overflow-y: hidden;
+}
+
+DataTable > .datatable--header {
+    background: $tm-panel;
+    color: $tm-subtle;
+    text-style: bold;
+}
+
+DataTable > .datatable--cursor {
+    background: $tm-primary;
+    color: $tm-background;
+    text-style: bold;
+}
+
+DataTable > .datatable--hover {
+    background: $tm-panel;
+}
+
+Input {
+    background: $tm-panel;
+    color: $tm-foreground;
+    border: tall $tm-border;
+}
+
+Input:focus {
+    border: tall $tm-primary;
+}
+
+Button {
+    background: $tm-panel;
+    color: $tm-foreground;
+    border: none;
+    min-width: 10;
+}
+
+Button:hover { background: $tm-overlay; }
+Button.-primary { background: $tm-primary; color: $tm-background; }
+
+/* ------------------------------------------------------------- player bar */
+#player-bar {
+    height: 4;
+    background: $tm-surface;
+    border-top: solid $tm-border;
+    padding: 0 1;
+}
+
+#now-playing {
+    width: 1fr;
+    height: 2;
+}
+
+#track-title {
+    color: $tm-foreground;
+    text-style: bold;
+}
+
+#track-artist { color: $tm-muted; }
+
+#transport {
+    width: auto;
+    color: $tm-primary;
+    content-align: center middle;
+}
+
+#progress-row { height: 1; }
+
+#time-elapsed, #time-total {
+    width: 8;
+    color: $tm-subtle;
+    content-align: center middle;
+}
+
+#seek-bar { width: 1fr; }
+
+#status-bar {
+    height: 1;
+    background: $tm-panel;
+    color: $tm-subtle;
+    padding: 0 1;
+}
+
+/* ----------------------------------------------------------------- panels */
+QueuePanel, LyricsPanel, VisualizerWidget, ArtworkWidget, TrackInfoPanel {
+    background: $tm-surface;
+    padding: 0 1;
+}
+
+TrackInfoPanel {
+    height: auto;
+    padding: 1 1 0 1;
+}
+
+#track-info { color: $tm-foreground; }
+
+QueuePanel { height: 1fr; }
+
+.panel-title {
+    color: $tm-accent;
+    text-style: bold;
+    height: 1;
+}
+
+LyricsPanel { height: 1fr; }
+
+.lyric-line { color: $tm-subtle; }
+.lyric-active { color: $tm-highlight; text-style: bold; }
+
+VisualizerWidget { height: 9; }
+
+ArtworkWidget {
+    height: auto;
+    content-align: center middle;
+}
+
+/* ----------------------------------------------------------------- modals */
+.dialog {
+    background: $tm-surface;
+    border: thick $tm-primary;
+    padding: 1 2;
+    width: 70;
+    height: auto;
+    max-height: 80%;
+}
+
+.dialog-title {
+    color: $tm-primary;
+    text-style: bold;
+    padding-bottom: 1;
+}
+
+.dialog-buttons {
+    height: auto;
+    align-horizontal: right;
+    padding-top: 1;
+}
+
+.palette {
+    background: $tm-surface;
+    border: thick $tm-accent;
+    width: 80;
+    height: 24;
+    padding: 1;
+}
+
+HelpScreen .help-column { width: 1fr; padding: 0 2; }
+
+Toast, .notification {
+    background: $tm-panel;
+    color: $tm-foreground;
+    border-left: thick $tm-primary;
+}
+
+Footer {
+    background: $tm-panel;
+    color: $tm-subtle;
+}
+
+LoadingIndicator { color: $tm-primary; }

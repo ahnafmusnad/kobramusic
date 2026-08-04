@@ -19,8 +19,8 @@ examples:
   kobramusic download <url> --headless        download without opening the UI
   kobramusic scan --headless                  rebuild the library index
 
-documentation: https://github.com/kobramusic/kobramusic/tree/main/docs
-report issues: https://github.com/kobramusic/kobramusic/issues
+documentation: https://github.com/ahnafmusnad/kobramusic/tree/main/docs
+report issues: https://github.com/ahnafmusnad/kobramusic/issues
 """
 
 

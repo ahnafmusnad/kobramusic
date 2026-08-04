@@ -43,8 +43,8 @@ class HelpScreen(ModalScreen[None]):
                 yield Static(table)
             yield Static(
                 Text(
-                    "\nDocs: https://github.com/kobramusic/kobramusic/tree/main/docs"
-                    "\nIssues: https://github.com/kobramusic/kobramusic/issues",
+                    "\nDocs: https://github.com/ahnafmusnad/kobramusic/tree/main/docs"
+                    "\nIssues: https://github.com/ahnafmusnad/kobramusic/issues",
                     style="dim",
                 )
             )

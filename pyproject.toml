@@ -49,9 +49,9 @@ dev = [
 sixel = ["libsixel-python>=0.5"]
 
 [project.urls]
-Homepage = "https://github.com/kobramusic/kobramusic"
-Documentation = "https://github.com/kobramusic/kobramusic/tree/main/docs"
-Issues = "https://github.com/kobramusic/kobramusic/issues"
+Homepage = "https://github.com/ahnafmusnad/kobramusic"
+Documentation = "https://github.com/ahnafmusnad/kobramusic/tree/main/docs"
+Issues = "https://github.com/ahnafmusnad/kobramusic/issues"
 
 [project.scripts]
 kobramusic = "kobramusic.main:main"

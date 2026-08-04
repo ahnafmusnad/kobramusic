@@ -8,9 +8,9 @@ through **libmpv**, and resolves remote media with **yt-dlp**. Local files and
 YouTube videos live in the *same* queue, so you never have to think about where
 a track came from.
 
-- Homepage: <https://github.com/kobramusic/kobramusic>
-- Documentation: <https://github.com/kobramusic/kobramusic/tree/main/docs>
-- Issue tracker: <https://github.com/kobramusic/kobramusic/issues>
+- Homepage: <https://github.com/ahnafmusnad/kobramusic>
+- Documentation: <https://github.com/ahnafmusnad/kobramusic/tree/main/docs>
+- Issue tracker: <https://github.com/ahnafmusnad/kobramusic/issues>
 
 ---
 
@@ -56,17 +56,9 @@ isolated environment, puts `kobramusic` on your PATH and adds it to your
 applications menu.
 
 ```bash
-git clone https://github.com/kobramusic/kobramusic
+git clone https://github.com/ahnafmusnad/kobramusic
 cd kobramusic
 bash install.sh
-```
-
-Or install Kobramusic directly:
-
-```bash
-pipx install kobramusic          # recommended: isolated environment
-# or
-pip install --user kobramusic
 ```
 
 Full details — including Windows notes and troubleshooting — are in
@@ -140,5 +132,5 @@ still exercises the queue, statistics and the entire UI.
 
 ## License
 
-MIT. Contributions welcome — please open an issue at
-<https://github.com/kobramusic/kobramusic/issues> before starting large changes.
+GPL-3.0. Contributions welcome — please open an issue at
+<https://github.com/ahnafmusnad/kobramusic/issues> before starting large changes.

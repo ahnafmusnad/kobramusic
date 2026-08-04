@@ -165,4 +165,4 @@ disabled = ["hello"]
 ```
 
 Questions and plugin showcases are welcome at
-<https://github.com/kobramusic/kobramusic/issues>.
+<https://github.com/ahnafmusnad/kobramusic/issues>.

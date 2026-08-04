@@ -54,7 +54,7 @@ The repository ships `install.sh`, which does everything for you:
 - installs a **desktop entry** so Kobramusic appears in your applications menu.
 
 ```bash
-git clone https://github.com/kobramusic/kobramusic
+git clone https://github.com/ahnafmusnad/kobramusic
 cd kobramusic
 bash install.sh                  # full setup
 bash install.sh --no-dev         # skip test/lint extras
@@ -78,7 +78,7 @@ pip install "kobramusic[dev]"     # test + lint toolchain
 ## 3. From source
 
 ```bash
-git clone https://github.com/kobramusic/kobramusic
+git clone https://github.com/ahnafmusnad/kobramusic
 cd kobramusic
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
@@ -125,7 +125,7 @@ Set `ui.artwork_protocol = "blocks"` (or `"ascii"`) and
 **Terminal locks up after a crash**
 Run `reset` (or `stty sane`). Crash details are written to
 `kobramusic.crash.log` in the state directory — attach it when reporting at
-<https://github.com/kobramusic/kobramusic/issues>.
+<https://github.com/ahnafmusnad/kobramusic/issues>.
 
 ## Uninstall
 

@@ -19,6 +19,10 @@ LOG_FILENAME: Final[str] = "kobramusic.log"
 CRASH_LOG_FILENAME: Final[str] = "crash.log"
 SESSION_FILENAME: Final[str] = "session.json"
 
+#: One-shot seed file written by install.sh so the first run can pre-apply the
+#: browser the user picked during installation (deleted after use).
+BROWSER_SEED_FILENAME: Final[str] = ".browser-seed"
+
 #: Audio containers we are able to read metadata for and hand to libmpv.
 AUDIO_EXTENSIONS: Final[frozenset[str]] = frozenset(
     {

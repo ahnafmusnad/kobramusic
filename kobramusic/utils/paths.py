@@ -18,6 +18,7 @@ from platformdirs import user_cache_dir, user_config_dir, user_data_dir, user_st
 
 from kobramusic.constants import (
     APP_NAME,
+    BROWSER_SEED_FILENAME,
     CONFIG_FILENAME,
     CRASH_LOG_FILENAME,
     DATABASE_FILENAME,
@@ -52,6 +53,12 @@ class AppPaths:
     @property
     def keymap_file(self) -> Path:
         return self.config_dir / KEYMAP_FILENAME
+
+    @property
+    def browser_seed_file(self) -> Path:
+        """One-shot file install.sh writes so the first run pre-fills the
+        cookie browser choice, deleted after it is consumed."""
+        return self.config_dir / BROWSER_SEED_FILENAME
 
     @property
     def database_file(self) -> Path:

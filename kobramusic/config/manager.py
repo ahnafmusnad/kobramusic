@@ -9,6 +9,7 @@ them knowing about each other.
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import tomllib
 from pathlib import Path
@@ -108,7 +109,7 @@ class ConfigManager:
     def _read_toml(self, path: Path, *, create_if_missing: bool) -> dict[str, Any]:
         if not path.exists():
             if create_if_missing:
-                self._write_defaults(path)
+                return self._write_defaults(path) or {}
             return {}
         try:
             with path.open("rb") as handle:
@@ -124,26 +125,48 @@ class ConfigManager:
                 self._warnings.append(f"{path.name} is invalid TOML and could not be moved aside")
             _log.error("Failed to parse %s: %s", path, exc)
             if create_if_missing:
-                self._write_defaults(path)
+                return self._write_defaults(path) or {}
             return {}
         except OSError as exc:
             raise ConfigParseError(
                 f"Could not read {path}", hint="Check file permissions.", cause=exc
             ) from exc
 
-    def _write_defaults(self, path: Path) -> None:
+    def _write_defaults(self, path: Path) -> dict[str, Any]:
         try:
             if path == self.paths.keymap_file:
-                payload = {"keybindings": KeyMap().to_dict()}
+                payload: dict[str, Any] = {"keybindings": KeyMap().to_dict()}
                 header = "# Kobramusic keybindings\n# See docs/keybindings.md\n"
             else:
                 payload = Config().to_dict()
+                self._apply_browser_seed(payload)
                 header = CONFIG_HEADER
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(header + "\n" + tomli_w.dumps(payload), encoding="utf-8")
             _log.info("Created default %s", path.name)
+            return payload
         except OSError as exc:
             _log.error("Could not create %s: %s", path, exc)
+            return {}
+
+    def _apply_browser_seed(self, payload: dict[str, Any]) -> None:
+        """Pre-fill ``youtube.use_cookies_from_browser`` from the one-shot seed
+        file written by install.sh, then delete that seed file."""
+        seed = self.paths.browser_seed_file
+        if not seed.exists():
+            return
+        try:
+            browser = seed.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            _log.warning("Could not read browser seed: %s", exc)
+            return
+        if browser:
+            youtube = payload.setdefault("youtube", {})
+            if not youtube.get("use_cookies_from_browser"):
+                youtube["use_cookies_from_browser"] = browser
+                _log.info("Pre-filled youtube.use_cookies_from_browser=%r", browser)
+        with contextlib.suppress(OSError):
+            seed.unlink()
 
     # ---------------------------------------------------------------- saving --
     def save(self) -> None:

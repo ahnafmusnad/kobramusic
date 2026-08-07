@@ -352,6 +352,52 @@ EOF
     esac
 fi
 
+# -- Browser cookies (optional) ------------------------------------------------
+# Ask which browser the user is logged into so the first run can pre-fill
+# youtube.use_cookies_from_browser — without it, sign-in / age-restricted
+# YouTube videos cannot be played.  The answer is dropped into a one-shot seed
+# file that the app consumes and deletes on its first launch.
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kobramusic"
+SEED_FILE="$CONFIG_DIR/.browser-seed"
+
+ask_browser_cookies() {
+    local choice=""
+    echo
+    echo "YouTube sometimes requires your browser's login cookies to play"
+    echo "sign-in / age-restricted videos (e.g. \"This video requires sign-in\")."
+    echo "Kobramusic can use cookies from the browser you are logged into:"
+    echo
+    echo "  1) Chrome        5) Chromium"
+    echo "  2) Firefox       6) Opera"
+    echo "  3) Edge          7) Brave"
+    echo "  4) Safari        8) Skip (not needed for normal videos)"
+    echo
+    while :; do
+        printf "Which browser do you use for YouTube? [1-8, default 8] "
+        if [ "${CI:-}" = "1" ] || [ ! -t 0 ]; then
+            echo "8 (non-interactive)"
+            return 0
+        fi
+        IFS= read -r choice || break
+        choice="${choice:-8}"
+        case "$choice" in
+            1) echo chrome  >"$SEED_FILE"; return 0 ;;
+            2) echo firefox >"$SEED_FILE"; return 0 ;;
+            3) echo edge    >"$SEED_FILE"; return 0 ;;
+            4) echo safari  >"$SEED_FILE"; return 0 ;;
+            5) echo chromium>"$SEED_FILE"; return 0 ;;
+            6) echo opera   >"$SEED_FILE"; return 0 ;;
+            7) echo brave   >"$SEED_FILE"; return 0 ;;
+            8) echo "Skipping browser cookies setup."; return 0 ;;
+            *) echo "Please enter a number 1-8." ;;
+        esac
+    done
+}
+
+# -- Browser cookies (optional) ------------------------------------------------
+# Only prompted when run interactively; skipped automatically otherwise.
+ask_browser_cookies
+
 # -- Verify ------------------------------------------------------------------
 echo
 echo "Verifying installation..."

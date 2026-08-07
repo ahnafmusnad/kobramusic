@@ -9,6 +9,7 @@ services can be driven headlessly by the CLI.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -63,6 +64,7 @@ from kobramusic.ui.screens import (
     MetadataScreen,
     PaletteScreen,
     PromptScreen,
+    SplashScreen,
 )
 from kobramusic.ui.views import (
     VIEW_IDS,
@@ -93,6 +95,23 @@ _log = get_logger("ui.app")
 # Player bar (4) + status bar (1) + footer (1), so the right dock is always
 # exactly ``app_height - 6`` rows tall.
 _DOCK_OVERHEAD = 6
+
+# Minimum time the cobra splash is shown for at startup (seconds).
+_SPLASH_HOLD = 4.0
+
+# How long to wait between internet connectivity polls while offline.
+_RETRY_INTERVAL = 2.0
+
+# Endpoints probed to decide whether there really is an internet connection.
+# The gstatic generate_204 endpoint is the classic "internet connectivity"
+# check: it returns HTTP 204 with no body and is served by a CDN that is
+# reachable only when the network path actually works.
+_PING_ENDPOINTS = (
+    "https://www.gstatic.com/generate_204",
+    "https://1.1.1.1",
+    "https://example.com",
+)
+_PING_TIMEOUT = 3.0
 
 _SEVERITY = {
     NotificationLevel.INFO: "information",
@@ -173,10 +192,42 @@ class KobramusicApp(App[None]):
         if config.ui.show_visualizer:
             self.set_interval(1.0 / max(5, config.visualizer.fps), self._on_visualizer_tick)
 
+# Cover the whole window with the cobra splash.  It is revealed once
+        #   * at least four seconds have elapsed, AND
+        #   * an internet connection is available, AND
+        #   * the startup view has finished loading.
+        # If the network is down the splash switches to "no internet
+        # connection" immediately and keeps waiting until connectivity
+        # returns; the app never closes on its own.
+        splash = SplashScreen()
+        self.push_screen(splash)
+        splash_started = time.monotonic()
+
+        online = await self._has_network()
+
+        # Swap the tag right away so the user isn't left staring at
+        # "loading..." while the minimum hold elapses.
+        if not online:
+            splash.set_status("no internet connection")
+
+        elapsed = time.monotonic() - splash_started
+        hold = max(0.0, _SPLASH_HOLD - elapsed)
+        if hold:
+            await asyncio.sleep(hold)
+
+        # If we were offline, keep polling until connectivity returns, then
+        # let the app continue to load as usual.
+        while not online:
+            await asyncio.sleep(_RETRY_INTERVAL)
+            online = await self._has_network()
+        splash.set_status("loading...")
+
         startup = config.general.startup_screen.value
         if startup == "last":
             startup = "home"
         await self.show_view(startup if startup in VIEW_IDS else "home")
+
+        self.pop_screen()
 
         self._refresh_queue_panel()
         self.status_bar.set_right(
@@ -192,6 +243,36 @@ class KobramusicApp(App[None]):
                 timeout=12,
             )
         self._ui_ready = True
+
+    # --------------------------------------------------------------- splash --
+    async def _has_network(self) -> bool:
+        """Return whether a real internet connection is reachable.
+
+        Probes a handful of public HTTPS endpoints (using ``httpx``, which is
+        already a runtime dependency) and reports online only if at least one
+        responds.  A bare TCP connect is deliberately avoided because a router
+        or captive portal can answer a SYN even when there is no internet.
+        """
+        import httpx
+
+        timeout = httpx.Timeout(_PING_TIMEOUT)
+        verify = self.services.config.network.verify_ssl
+        try:
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                verify=verify,
+                follow_redirects=True,
+            ) as client:
+                for endpoint in _PING_ENDPOINTS:
+                    try:
+                        response = await client.get(endpoint)
+                    except httpx.TransportError:
+                        continue
+                    if response.status_code < 500:
+                        return True
+        except httpx.HTTPError:
+            pass
+        return False
 
     # ---------------------------------------------------------- convenience --
     @property

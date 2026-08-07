@@ -10,6 +10,7 @@ from kobramusic.ui.screens.dialogs import (
 )
 from kobramusic.ui.screens.help import HelpScreen
 from kobramusic.ui.screens.palette import Command, PaletteScreen
+from kobramusic.ui.screens.splash import SplashScreen
 
 __all__ = [
     "ChoiceScreen",
@@ -19,4 +20,5 @@ __all__ = [
     "MetadataScreen",
     "PaletteScreen",
     "PromptScreen",
+    "SplashScreen",
 ]

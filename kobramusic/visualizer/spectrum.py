@@ -143,13 +143,9 @@ def _resample(values: list[float], count: int) -> list[float]:
 
 
 def _colour(fraction: float, gradient: bool) -> Style:
-    if not gradient:
-        return Style(color="cyan")
-    if fraction < 0.45:
-        return Style(color="green")
-    if fraction < 0.75:
-        return Style(color="yellow")
-    return Style(color="red")
+    # Single accent colour — no three-band gradient.
+    del fraction, gradient
+    return Style(color="magenta")
 
 
 def _render_bars(
@@ -213,8 +209,7 @@ def _render_oscilloscope(
     centre = (height - 1) / 2
     for column, value in enumerate(values):
         offset = (value - 0.5) * 2 * centre
-        row = int(round(centre - offset))
-        grid[max(0, min(height - 1, row))][column] = "•"
+        grid[max(0, min(height - 1, round(centre - offset)))][column] = "•"
     text = Text()
     for index, row_cells in enumerate(grid):
         text.append("".join(row_cells), _colour(0.6, config.gradient))

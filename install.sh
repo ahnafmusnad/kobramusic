@@ -359,6 +359,7 @@ fi
 # file that the app consumes and deletes on its first launch.
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kobramusic"
 SEED_FILE="$CONFIG_DIR/.browser-seed"
+mkdir -p "$CONFIG_DIR"
 
 ask_browser_cookies() {
     local choice=""

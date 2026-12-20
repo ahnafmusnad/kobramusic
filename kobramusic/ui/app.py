@@ -9,8 +9,8 @@ services can be driven headlessly by the CLI.
 from __future__ import annotations
 
 import asyncio
-import time
-from collections.abc import Callable
+import contextlib
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from textual import events
@@ -23,6 +23,7 @@ from textual.widgets import ContentSwitcher, Footer, Input
 import kobramusic.compat  # noqa: F401  (must precede any widget import)
 from kobramusic import __version__
 from kobramusic.config.keymap import Action
+from kobramusic.events.bus import Subscription
 from kobramusic.events.types import (
     ConfigChanged,
     DownloadCompleted,
@@ -99,19 +100,18 @@ _DOCK_OVERHEAD = 6
 # Minimum time the cobra splash is shown for at startup (seconds).
 _SPLASH_HOLD = 4.0
 
-# How long to wait between internet connectivity polls while offline.
-_RETRY_INTERVAL = 2.0
+#: Keymap actions that belong to the focused list/table rather than the app,
+#: mapped to the Textual widget action that implements them.
+_NAV_ACTIONS: dict[Action, str] = {
+    Action.CURSOR_UP: "cursor_up",
+    Action.CURSOR_DOWN: "cursor_down",
+    Action.CURSOR_TOP: "scroll_top",
+    Action.CURSOR_BOTTOM: "scroll_bottom",
+    Action.PAGE_UP: "page_up",
+    Action.PAGE_DOWN: "page_down",
+    Action.ACTIVATE: "select_cursor",
+}
 
-# Endpoints probed to decide whether there really is an internet connection.
-# The gstatic generate_204 endpoint is the classic "internet connectivity"
-# check: it returns HTTP 204 with no body and is served by a CDN that is
-# reachable only when the network path actually works.
-_PING_ENDPOINTS = (
-    "https://www.gstatic.com/generate_204",
-    "https://1.1.1.1",
-    "https://example.com",
-)
-_PING_TIMEOUT = 3.0
 
 _SEVERITY = {
     NotificationLevel.INFO: "information",
@@ -142,6 +142,7 @@ class KobramusicApp(App[None]):
         self._artwork_token = 0
         self._current_artwork: bytes | None = None
         self._ui_ready = False
+        self._subscriptions: list[Subscription] = []
         super().__init__()
 
     # ------------------------------------------------------------- theming --
@@ -192,43 +193,24 @@ class KobramusicApp(App[None]):
         if config.ui.show_visualizer:
             self.set_interval(1.0 / max(5, config.visualizer.fps), self._on_visualizer_tick)
 
-# Cover the whole window with the cobra splash.  It is revealed once
-        #   * at least four seconds have elapsed, AND
-        #   * an internet connection is available, AND
-        #   * the startup view has finished loading.
-        # If the network is down the splash switches to "no internet
-        # connection" immediately and keeps waiting until connectivity
-        # returns; the app never closes on its own.
-        splash = SplashScreen()
-        self.push_screen(splash)
-        splash_started = time.monotonic()
-
-        online = await self._has_network()
-
-        # Swap the tag right away so the user isn't left staring at
-        # "loading..." while the minimum hold elapses.
-        if not online:
-            splash.set_status("no internet connection")
-
-        elapsed = time.monotonic() - splash_started
-        hold = max(0.0, _SPLASH_HOLD - elapsed)
-        if hold:
-            await asyncio.sleep(hold)
-
-        # If we were offline, keep polling until connectivity returns, then
-        # let the app continue to load as usual.
-        while not online:
-            await asyncio.sleep(_RETRY_INTERVAL)
-            online = await self._has_network()
-        splash.set_status("loading...")
-
         startup = config.general.startup_screen.value
-        if startup == "last":
-            startup = "home"
-        await self.show_view(startup if startup in VIEW_IDS else "home")
+        splash = SplashScreen()
+        await self.push_screen(splash)
+        await asyncio.sleep(_SPLASH_HOLD)
+        await self.pop_screen()
+        self._spawn(
+            lambda: self.show_view(startup if startup in VIEW_IDS else "home"),
+            group="startup",
+            title="Startup",
+        )
 
-        self.pop_screen()
-
+        self._ui_ready = True
+        self._sync_player_bar()
+        current = self.services.player.current_track
+        if current is not None:
+            self.track_info.set_track(current)
+            if config.ui.show_artwork:
+                self._spawn(lambda: self._load_artwork(current), exclusive=True, group="artwork")
         self._refresh_queue_panel()
         self.status_bar.set_right(
             f"backend: {self.services.player.backend_name}"
@@ -242,37 +224,6 @@ class KobramusicApp(App[None]):
                 severity="warning",
                 timeout=12,
             )
-        self._ui_ready = True
-
-    # --------------------------------------------------------------- splash --
-    async def _has_network(self) -> bool:
-        """Return whether a real internet connection is reachable.
-
-        Probes a handful of public HTTPS endpoints (using ``httpx``, which is
-        already a runtime dependency) and reports online only if at least one
-        responds.  A bare TCP connect is deliberately avoided because a router
-        or captive portal can answer a SYN even when there is no internet.
-        """
-        import httpx
-
-        timeout = httpx.Timeout(_PING_TIMEOUT)
-        verify = self.services.config.network.verify_ssl
-        try:
-            async with httpx.AsyncClient(
-                timeout=timeout,
-                verify=verify,
-                follow_redirects=True,
-            ) as client:
-                for endpoint in _PING_ENDPOINTS:
-                    try:
-                        response = await client.get(endpoint)
-                    except httpx.TransportError:
-                        continue
-                    if response.status_code < 500:
-                        return True
-        except httpx.HTTPError:
-            pass
-        return False
 
     # ---------------------------------------------------------- convenience --
     @property
@@ -315,29 +266,51 @@ class KobramusicApp(App[None]):
     # ------------------------------------------------------------ event bus --
     def _subscribe(self) -> None:
         bus = self.services.bus
-        bus.subscribe(PlaybackStateChanged, self._on_state_changed)
-        bus.subscribe(TrackChanged, self._on_track_changed)
-        bus.subscribe(PlaybackPositionChanged, self._on_position)
-        bus.subscribe(VolumeChanged, self._on_volume)
-        bus.subscribe(SpeedChanged, self._on_speed)
-        bus.subscribe(RepeatModeChanged, self._on_repeat)
-        bus.subscribe(ShuffleChanged, self._on_shuffle)
-        bus.subscribe(QueueChanged, self._on_queue_changed)
-        bus.subscribe(PlaybackErrorOccurred, self._on_playback_error)
-        bus.subscribe(NotificationRequested, self._on_notification)
-        bus.subscribe(LibraryScanProgress, self._on_scan_progress)
-        bus.subscribe(LibraryScanFinished, self._on_scan_finished)
-        bus.subscribe(LibraryUpdated, self._on_library_updated)
-        bus.subscribe(PlaylistsChanged, self._on_playlists_changed)
-        bus.subscribe(LyricsLoaded, self._on_lyrics_loaded)
-        bus.subscribe(LyricsUnavailable, self._on_lyrics_missing)
-        bus.subscribe(ConfigChanged, self._on_config_changed)
+        handlers: list[tuple[type, Callable[..., None]]] = [
+            (PlaybackStateChanged, self._on_state_changed),
+            (TrackChanged, self._on_track_changed),
+            (PlaybackPositionChanged, self._on_position),
+            (VolumeChanged, self._on_volume),
+            (SpeedChanged, self._on_speed),
+            (RepeatModeChanged, self._on_repeat),
+            (ShuffleChanged, self._on_shuffle),
+            (QueueChanged, self._on_queue_changed),
+            (PlaybackErrorOccurred, self._on_playback_error),
+            (NotificationRequested, self._on_notification),
+            (LibraryScanProgress, self._on_scan_progress),
+            (LibraryScanFinished, self._on_scan_finished),
+            (LibraryUpdated, self._on_library_updated),
+            (PlaylistsChanged, self._on_playlists_changed),
+            (LyricsLoaded, self._on_lyrics_loaded),
+            (LyricsUnavailable, self._on_lyrics_missing),
+            (ConfigChanged, self._on_config_changed),
+        ]
         for event_type in (DownloadProgress, DownloadStateChanged, DownloadCompleted,
                            DownloadFailed):
-            bus.subscribe(event_type, self._on_download_event)
+            handlers.append((event_type, self._on_download_event))
+        self._subscriptions = [
+            bus.subscribe(event_type, handler) for event_type, handler in handlers
+        ]
+
+    def detach(self) -> None:
+        """Stop listening to the services once the UI is gone.
+
+        The services keep publishing while they shut down (the engine reports
+        its final state change, for instance); without this every such event
+        hit a torn-down screen stack and logged an ``IndexError``.
+        """
+        self._ui_ready = False
+        for subscription in getattr(self, "_subscriptions", []):
+            with contextlib.suppress(Exception):  # best effort
+                subscription.unsubscribe()
+        self._subscriptions = []
+
+    @property
+    def _ui_live(self) -> bool:
+        return self._ui_ready and bool(self.screen_stack) and not self._exit
 
     def _on_state_changed(self, event: PlaybackStateChanged) -> None:
-        if not self._ui_ready:
+        if not self._ui_live:
             return
         self.player_bar.state = event.state
         self.visualizer.set_playing(event.state is PlaybackState.PLAYING)
@@ -346,7 +319,7 @@ class KobramusicApp(App[None]):
         )
 
     def _on_track_changed(self, event: TrackChanged) -> None:
-        if not self._ui_ready:
+        if not self._ui_live:
             return
         track = event.track
         self.player_bar.track = track
@@ -364,10 +337,10 @@ class KobramusicApp(App[None]):
         if self.services.config.lyrics.enabled:
             self.services.lyrics.load_for(track)
         if self.services.config.ui.show_artwork:
-            self.run_worker(self._load_artwork(track), exclusive=True, group="artwork")
+            self._spawn(lambda: self._load_artwork(track), exclusive=True, group="artwork")
 
     def _on_position(self, event: PlaybackPositionChanged) -> None:
-        if not self._ui_ready:
+        if not self._ui_live:
             return
         self.player_bar.position = event.position
         if event.duration:
@@ -376,28 +349,28 @@ class KobramusicApp(App[None]):
             self.lyrics_panel.update_position(event.position)
 
     def _on_volume(self, event: VolumeChanged) -> None:
-        if not self._ui_ready:
+        if not self._ui_live:
             return
         self.player_bar.volume = event.volume
         self.player_bar.muted = event.muted
 
     def _on_speed(self, event: SpeedChanged) -> None:
-        if not self._ui_ready:
+        if not self._ui_live:
             return
         self.player_bar.speed = event.speed
 
     def _on_repeat(self, event: RepeatModeChanged) -> None:
-        if not self._ui_ready:
+        if not self._ui_live:
             return
         self.player_bar.repeat = event.mode
 
     def _on_shuffle(self, event: ShuffleChanged) -> None:
-        if not self._ui_ready:
+        if not self._ui_live:
             return
         self.player_bar.shuffle = event.enabled
 
     def _on_queue_changed(self, event: QueueChanged) -> None:
-        if not self._ui_ready:
+        if not self._ui_live:
             return
         self._refresh_queue_panel()
         try:
@@ -406,10 +379,14 @@ class KobramusicApp(App[None]):
             pass
 
     def _on_playback_error(self, event: PlaybackErrorOccurred) -> None:
+        if not self.screen_stack or self._exit:
+            return
         body = event.message + (f"\n{event.hint}" if event.hint else "")
         self.notify(body, title="Playback", severity="error", timeout=9)
 
     def _on_notification(self, event: NotificationRequested) -> None:
+        if not self.screen_stack or self._exit:
+            return
         self.notify(
             event.message,
             title=event.title or "",
@@ -418,7 +395,7 @@ class KobramusicApp(App[None]):
         )
 
     def _on_scan_progress(self, event: LibraryScanProgress) -> None:
-        if not self._ui_ready:
+        if not self._ui_live:
             return
         fraction = event.fraction
         percent = f" {fraction * 100:3.0f}%" if fraction is not None else ""
@@ -427,23 +404,31 @@ class KobramusicApp(App[None]):
         )
 
     def _on_scan_finished(self, event: LibraryScanFinished) -> None:
-        if not self._ui_ready:
+        if not self._ui_live:
             return
         self.status_bar.set_left("Ready")
 
     def _on_library_updated(self, event: LibraryUpdated) -> None:
-        self.run_worker(self._reload_current_view(), group="reload")
+        if not self.screen_stack or self._exit:
+            return
+        # Only views that render library data need a refresh; reloading Home
+        # here force-refetched trending from YouTube after every scan.
+        if self._current_view not in {"library", "playlists", "statistics"}:
+            return
+        self._spawn(self._reload_current_view, group="reload")
 
     def _on_playlists_changed(self, event: PlaylistsChanged) -> None:
+        if not self._ui_live:
+            return
         if self._current_view == "playlists":
-            self.run_worker(self._reload_current_view(), group="reload")
+            self._spawn(self._reload_current_view, group="reload")
 
     def _on_lyrics_loaded(self, event: LyricsLoaded) -> None:
-        if self._ui_ready:
+        if self._ui_live:
             self.lyrics_panel.set_lyrics(event.lyrics)
 
     def _on_lyrics_missing(self, event: LyricsUnavailable) -> None:
-        if self._ui_ready:
+        if self._ui_live:
             self.lyrics_panel.set_lyrics(None)
 
     def _on_download_event(self, event: object) -> None:
@@ -453,6 +438,8 @@ class KobramusicApp(App[None]):
             pass
 
     def _on_config_changed(self, event: ConfigChanged) -> None:
+        if not self.screen_stack or self._exit:
+            return
         if event.section in {"playback", "*"} and event.key in {"auto_radio", None}:
             self.player_bar.radio = self.services.config.playback.auto_radio
         if event.section in {"ui", "*"}:
@@ -616,13 +603,50 @@ class KobramusicApp(App[None]):
         bar.radio = self.services.config.playback.auto_radio
 
     # ------------------------------------------------------- widget messages --
-    async def on_sidebar_navigate(self, message: Sidebar.Navigate) -> None:
-        await self.show_view(message.view)
+    def on_sidebar_navigate(self, message: Sidebar.Navigate) -> None:
+        self._spawn(lambda: self.show_view(message.view), group="navigation", title="Navigation")
+
+    def _spawn(
+        self,
+        work: Callable[[], Awaitable[object]],
+        *,
+        group: str,
+        title: str | None = None,
+        exclusive: bool = False,
+    ) -> None:
+        """Run ``work`` as a worker whose failure can never kill the app.
+
+        Textual's default for a failing worker is to exit the whole
+        application; a flaky network request must not do that.  Failures are
+        logged and, when ``title`` is given, shown as a notification.
+        """
+
+        async def guarded() -> None:
+            try:
+                await work()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _log.warning("%s task failed: %s", group, exc, exc_info=True)
+                if title is not None and self._ui_live:
+                    message = getattr(exc, "message", None) or str(exc)
+                    self.notify(message, title=title, severity="error", timeout=8)
+
+        self.run_worker(guarded(), group=group, exclusive=exclusive, exit_on_error=False)
+
+    def _start_playback(self, work: Callable[[], Awaitable[object]]) -> None:
+        """Run a playback request without blocking the app's message queue.
+
+        Resolving a YouTube stream takes seconds; awaiting it inside a message
+        handler froze every key binding (including pause/next) until it
+        finished.  The engine's loading token makes the newest request win.
+        """
+        self._spawn(work, group="playback", title="Playback")
 
     async def on_queue_panel_track_activated(
         self, message: QueuePanel.TrackActivated
     ) -> None:
-        await self.services.player.play_index(message.index)
+        self._start_playback(lambda: self.services.player.play_index(message.index))
 
     async def on_seek_bar_seeked(self, message: SeekBar.Seeked) -> None:
         self.services.player.seek_fraction(message.fraction)
@@ -636,7 +660,7 @@ class KobramusicApp(App[None]):
         self, message: TrackTable.TrackActivated
     ) -> None:
         if self._current_view == "queue":
-            await self.services.player.play_index(message.index)
+            self._start_playback(lambda: self.services.player.play_index(message.index))
             return
         allow_radio = self._current_view != "playlists"
         tracks = message.tracks or [message.track]
@@ -646,24 +670,30 @@ class KobramusicApp(App[None]):
             reason="activated",
             allow_radio=allow_radio,
         )
-        await self.services.player.play_track(message.track)
+        self._start_playback(lambda: self.services.player.play_track(message.track))
 
     async def on_result_table_result_activated(
         self, message: ResultTable.ResultActivated
     ) -> None:
-        await self._activate_result(message.result)
+        self._start_playback(lambda: self._activate_result(message.result))
 
     async def on_library_view_album_selected(
         self, message: LibraryView.AlbumSelected
     ) -> None:
-        tracks = await self.services.library.album_tracks(message.album, message.artist)
-        await self._play_collection(tracks, f"{message.artist} — {message.album}")
+        async def play() -> None:
+            tracks = await self.services.library.album_tracks(message.album, message.artist)
+            await self._play_collection(tracks, f"{message.artist} — {message.album}")
+
+        self._start_playback(play)
 
     async def on_library_view_artist_selected(
         self, message: LibraryView.ArtistSelected
     ) -> None:
-        tracks = await self.services.library.artist_tracks(message.artist)
-        await self._play_collection(tracks, message.artist)
+        async def play() -> None:
+            tracks = await self.services.library.artist_tracks(message.artist)
+            await self._play_collection(tracks, message.artist)
+
+        self._start_playback(play)
 
     async def _play_collection(
         self, tracks: list[Track], label: str, *, allow_radio: bool = True
@@ -715,7 +745,7 @@ class KobramusicApp(App[None]):
             await self.services.player.play_track(track)
 
     # --------------------------------------------------------------- keys --
-    async def on_key(self, event) -> None:
+    async def on_key(self, event: events.Key) -> None:
         if isinstance(self.focused, Input):
             return
         if self.screen is not self.screen_stack[0]:
@@ -723,8 +753,36 @@ class KobramusicApp(App[None]):
         action = self.services.config_manager.keymap.action_for(event.key)
         if action is None:
             return
+        # Textual delivers keys to the app even after the focused widget acted
+        # on them (Enter on a table row both selected the row *and* fired the
+        # global "play" action, which resumed or skipped the old track).
+        if (action in _NAV_ACTIONS or action is Action.PLAY) and self._focused_binds(event.key):
+            return
+        if action in _NAV_ACTIONS:
+            widget_action = _NAV_ACTIONS[action]
+            focused = self.focused
+            if widget_action and focused is not None:
+                handler = getattr(focused, f"action_{widget_action}", None)
+                if handler is not None:
+                    # Alternative keys (vim-style j/k, g g, G...) drive the
+                    # focused list the same way its native keys do.
+                    event.stop()
+                    result = handler()
+                    if asyncio.iscoroutine(result):
+                        await result
+            return
         event.stop()
-        self.run_worker(self.dispatch(action), group="dispatch")
+        self._spawn(lambda: self.dispatch(action), group="dispatch", title="Kobramusic")
+
+    def _focused_binds(self, key: str) -> bool:
+        """Whether the focused widget (or an ancestor below the screen) binds ``key``."""
+        node = self.focused
+        while node is not None and not isinstance(node, Screen):
+            bindings = getattr(node, "_bindings", None)
+            if bindings is not None and key in getattr(bindings, "key_to_bindings", {}):
+                return True
+            node = node.parent  # type: ignore[assignment]
+        return False
 
     def action_noop(self) -> None:
         """Placeholder so the footer can advertise bindings we handle in on_key."""

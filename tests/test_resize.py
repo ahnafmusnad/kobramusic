@@ -20,11 +20,14 @@ import pytest
 
 from kobramusic.services import Services
 from kobramusic.ui.app import KobramusicApp
+from kobramusic.utils.paths import make_paths
 
 
 @pytest.fixture(scope="module")
-async def services() -> AsyncGenerator[Services, None]:
-    services = await Services.create()
+async def services(tmp_path_factory: pytest.TempPathFactory) -> AsyncGenerator[Services, None]:
+    # Never touch the real user profile (config, database, audio device).
+    paths = make_paths(tmp_path_factory.mktemp("kobramusic"))
+    services = await Services.create(paths=paths, backend="null")
     yield services
     await services.shutdown()
 

@@ -173,6 +173,7 @@ class Services:
             stream_resolver=resolver.resolve,
             play_recorder=library.record_play,
             radio_expander=radio.expand,
+            stream_invalidator=resolver.invalidate,
             backend_override=backend,
         )
         player.bind_loop(asyncio.get_running_loop())

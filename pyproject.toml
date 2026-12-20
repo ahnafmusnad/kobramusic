@@ -28,7 +28,12 @@ dependencies = [
     "rich>=13.7",
     "prompt-toolkit>=3.0.43",
     "python-mpv>=1.0.6",
-    "yt-dlp>=2024.8.6",
+    # [default] pulls in yt-dlp-ejs (YouTube challenge solver scripts) and
+    # [deno] a bundled JavaScript runtime; without them many videos only
+    # expose storyboard images and refuse to play.
+    "yt-dlp[default,deno]>=2025.11.12",
+    # Needed to decrypt Chrome/Chromium/Brave/Edge cookies on Linux.
+    "secretstorage>=3.3; sys_platform == 'linux'",
     "mutagen>=1.47",
     "tomli-w>=1.0.0",
     "pillow>=10.3",

@@ -8,12 +8,9 @@ Two things in the lower layers need a nudge before the UI is imported:
    keeps those declarations working across Textual versions that do (and do
    not) provide the alias themselves.
 
-2. ``MpvBackend.set_equalizer`` — the ten band centre frequencies live on
-   :class:`~kobramusic.config.schema.AudioConfig`, which is a ``slots=True``
-   dataclass.  Slotted dataclasses drop their class-level defaults, so reading
-   the tuple off the *class* yields a slot descriptor instead of the numbers.
-   We rebind the method to an identical implementation that reads the constant
-   from this module.
+2. (removed) ``MpvBackend`` now reads the equaliser band frequencies from
+   the config instance itself, so the old ``set_equalizer`` override -- which
+   also wiped the visualiser's ``astats`` filter -- is no longer needed.
 
 Importing this module is idempotent and cheap; it never imports libmpv.
 """
@@ -32,44 +29,6 @@ try:  # pragma: no cover - textual is a hard dependency of the UI only
     if not hasattr(_Widget, "Message"):
         _Widget.Message = _Message  # type: ignore[attr-defined]
 except Exception:  # pragma: no cover - headless installs without textual
-    pass
-
-
-# --------------------------------------------------------------------------- #
-# 2. Player: equaliser band frequencies
-# --------------------------------------------------------------------------- #
-#: Centre frequencies (Hz) for the ten-band equaliser.
-BAND_FREQUENCIES: tuple[int, ...] = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
-
-
-def _set_equalizer(self: Any, bands: list[float], *, enabled: bool) -> None:
-    """Build an ``anequalizer`` filter chain from the band gains."""
-    from kobramusic.utils.logging import get_logger
-
-    log = get_logger("player.backend")
-    try:
-        if not enabled or not any(abs(gain) > 0.01 for gain in bands):
-            self._mpv.af = ""
-            return
-        segments = [
-            f"c0 f={freq} w={max(freq * 0.7, 20):.0f} g={gain:.1f} t=0|"
-            f"c1 f={freq} w={max(freq * 0.7, 20):.0f} g={gain:.1f} t=0"
-            for freq, gain in zip(BAND_FREQUENCIES, bands, strict=False)
-            if abs(gain) > 0.01
-        ]
-        if not segments:
-            self._mpv.af = ""
-            return
-        self._mpv.af = f"lavfi=[anequalizer={'|'.join(segments)}]"
-    except Exception as exc:  # pragma: no cover - depends on the host mpv build
-        log.warning("Equalizer could not be applied: %s", exc)
-
-
-try:  # pragma: no cover
-    from kobramusic.player import backend as _backend
-
-    _backend.MpvBackend.set_equalizer = _set_equalizer  # type: ignore[method-assign]
-except Exception:  # pragma: no cover
     pass
 
 

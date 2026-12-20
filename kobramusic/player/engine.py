@@ -57,6 +57,9 @@ PlayRecorder = Callable[[Track, float, bool], Awaitable[None]]
 #: Expands a seed track into a fresh list of related tracks (radio mode).
 RadioExpander = Callable[[Track, int], Awaitable[list[Track]]]
 
+#: Forgets any cached stream URL for a track so the next resolve is fresh.
+StreamInvalidator = Callable[[Track], Awaitable[None]]
+
 
 @dataclass(slots=True)
 class PlayerState:
@@ -100,6 +103,7 @@ class PlaybackEngine:
         stream_resolver: StreamResolver | None = None,
         play_recorder: PlayRecorder | None = None,
         radio_expander: RadioExpander | None = None,
+        stream_invalidator: StreamInvalidator | None = None,
         backend_override: str | None = None,
     ) -> None:
         self._bus = event_bus
@@ -108,6 +112,10 @@ class PlaybackEngine:
         self._resolve_stream = stream_resolver
         self._record_play = play_recorder
         self._radio_expander = radio_expander
+        self._invalidate_stream = stream_invalidator
+        # uid of the remote track already retried with a fresh stream URL
+        # after the backend failed to open it (so we retry at most once).
+        self._stream_retry_uid: str | None = None
         self._tasks = TaskRegistry("player")
 
         self._state = PlaybackState.IDLE
@@ -202,10 +210,12 @@ class PlaybackEngine:
         Returns ``False`` when the track could not be played; the caller
         (usually :meth:`next`) can then skip on rather than stalling.
         """
-        await self._flush_play(completed=False)
-
         self._loading_token += 1
         token = self._loading_token
+        await self._flush_play(completed=False)
+        if token != self._loading_token:
+            return False
+
         self._current = track
         self._position = 0.0
         self._position_armed = False
@@ -226,8 +236,12 @@ class PlaybackEngine:
         try:
             uri = await self._resolve_uri(track)
         except KobramusicError as exc:
+            if token != self._loading_token:
+                return False  # superseded; the newer request owns the state
             return self._fail(track, exc.message, exc.hint)
         except Exception as exc:  # pragma: no cover - defensive
+            if token != self._loading_token:
+                return False
             return self._fail(track, f"Could not resolve media: {exc}", None)
 
         if token != self._loading_token:
@@ -237,6 +251,8 @@ class PlaybackEngine:
         if resume_at is None and self._config.playback.remember_bookmarks:
             resume_at = track.bookmark or 0.0
 
+        if track.uid != self._stream_retry_uid:
+            self._stream_retry_uid = None
         try:
             if isinstance(self._backend, NullBackend):
                 self._backend.set_expected_duration(track.duration)
@@ -284,6 +300,10 @@ class PlaybackEngine:
             return
         current = self._current
         if current is not None:
+            if self._state in {PlaybackState.STOPPED, PlaybackState.IDLE}:
+                # The backend stopped on its own (device hiccup, stream
+                # dropped...).  Restart the track instead of ignoring the key.
+                await self.play_track(current)
             return
         async with self._advance_lock:
             # Another coroutine may have started playback while we waited for
@@ -309,7 +329,11 @@ class PlaybackEngine:
             await self.play()
 
     async def stop(self) -> None:
+        self._loading_token += 1
+        token = self._loading_token
         await self._flush_play(completed=False)
+        if token != self._loading_token:
+            return
         self._backend.stop()
         self._tasks.cancel("ticker")
         self._current = None
@@ -338,6 +362,10 @@ class PlaybackEngine:
                 if await self.play_track(track):
                     if await self._maybe_prefill_radio():
                         self._schedule_preload()
+                    return True
+                if self._current is not track:
+                    # A newer request (e.g. the user clicked a track) took
+                    # over while we were loading; do not skip past it.
                     return True
             self._bus.publish(
                 NotificationRequested(
@@ -700,7 +728,14 @@ class PlaybackEngine:
             case BackendEventType.BUFFERING:
                 self._bus.publish(BufferingProgress(percent=0.0))
             case BackendEventType.FINISHED:
-                self._tasks.spawn(self._on_finished(), name="finished")
+                if not self._position_armed or self._current is None:
+                    # End-of-file from the *previous* media while the next one
+                    # loads; acting on it would skip the freshly chosen track.
+                    return
+                self._position_armed = False
+                self._tasks.spawn(
+                    self._on_finished(self._current, self._loading_token), name="finished"
+                )
             case BackendEventType.STOPPED:
                 if not self._position_armed:
                     # A stale stop from the previous file while the next one is
@@ -710,22 +745,77 @@ class PlaybackEngine:
                     self._set_state(PlaybackState.STOPPED)
             case BackendEventType.ERROR:
                 fatal = bool(event.data.get("fatal", True))
-                self._bus.publish(
-                    PlaybackErrorOccurred(
-                        message=event.message or "Playback error",
-                        track=self._current,
-                        hint=event.data.get("hint"),
-                        recoverable=not fatal,
+                if not fatal:
+                    self._bus.publish(
+                        PlaybackErrorOccurred(
+                            message=event.message or "Playback error",
+                            track=self._current,
+                            hint=event.data.get("hint"),
+                            recoverable=True,
+                        )
                     )
+                    return
+                self._tasks.spawn(
+                    self._on_backend_error(
+                        self._current,
+                        self._loading_token,
+                        event.message or "Playback error",
+                        event.data.get("hint"),
+                    ),
+                    name="error-skip",
                 )
-                if fatal:
-                    self._tasks.spawn(self.next(manual=False), name="error-skip")
 
-    async def _on_finished(self) -> None:
-        track = self._current
+    async def _on_backend_error(
+        self, track: Track | None, token: int, message: str, hint: str | None
+    ) -> None:
+        """Recover from media the backend could not open or decode."""
+        if track is None or token != self._loading_token or track is not self._current:
+            return  # stale error from media we already moved away from
+        if (
+            track.is_remote
+            and self._invalidate_stream is not None
+            and self._stream_retry_uid != track.uid
+        ):
+            # Signed stream URLs expire and are bound to the IP that resolved
+            # them; a stale cached URL is the most common reason a song "does
+            # not play".  Resolve a fresh URL once before giving up on it.
+            self._stream_retry_uid = track.uid
+            _log.info("Retrying %s with a fresh stream URL", track.display_name)
+            try:
+                await self._invalidate_stream(track)
+            except Exception as exc:  # pragma: no cover - defensive
+                _log.debug("Stream invalidation failed: %s", exc)
+            if token != self._loading_token or track is not self._current:
+                return
+            position = self._position if self._position > 1.0 else None
+            if await self.play_track(track, start_at=position):
+                return
+            if track is not self._current:
+                return  # superseded while re-resolving
+        else:
+            _log.warning(
+                "Playback failed for %s: %s",
+                track.display_name,
+                message,
+            )
+            if hint is None and track.is_remote:
+                hint = (
+                    "YouTube refused the stream. If this keeps happening, update "
+                    "yt-dlp (re-run install.sh)."
+                )
+            self._bus.publish(
+                PlaybackErrorOccurred(message=message, track=track, hint=hint, recoverable=True)
+            )
+        await self.next(manual=False)
+
+    async def _on_finished(self, track: Track | None = None, token: int | None = None) -> None:
+        if track is None:
+            track = self._current
+        if token is not None and token != self._loading_token:
+            return  # a newer track was started before we got here
         played = self._listened
         await self._flush_play(completed=True)
-        if self._current is not track:
+        if self._current is not track or (token is not None and token != self._loading_token):
             # The user already moved on (manual next / queue click) while we
             # were flushing; advancing again would skip their chosen track.
             return

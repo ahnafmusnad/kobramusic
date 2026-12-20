@@ -8,16 +8,21 @@ stack trace.
 
 from __future__ import annotations
 
+import functools
 import re
+import shutil
+import sys
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Final
 
 from kobramusic.cache.manager import NS_METADATA, NS_SEARCH, NS_TRENDING, CacheManager
 from kobramusic.config.schema import NetworkConfig, YouTubeConfig
-from kobramusic.constants import MAX_SEARCH_RESULTS, USER_AGENT
+from kobramusic.constants import MAX_SEARCH_RESULTS
 from kobramusic.errors import (
     ExtractionError,
     GeoRestrictedError,
+    KobramusicError,
     MediaUnavailableError,
     ProviderError,
     RateLimitedError,
@@ -60,6 +65,145 @@ _TRENDING_FALLBACKS: Final = (
 )
 
 
+_ANSI_RE: Final = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+#: Fragments of yt-dlp error messages that mean "the browser cookies could not
+#: be loaded" (missing keyring module, browser not installed, locked DB, ...).
+#: Such a failure has nothing to do with the video itself, so the request is
+#: retried without cookies instead of failing every search and every play.
+_COOKIE_ERROR_TOKENS: Final = (
+    "secretstorage",
+    "keyring",
+    "cookies database",
+    "cookie database",
+    "could not find chrome",
+    "could not find firefox",
+    "could not copy",
+    "failed to decrypt",
+    "failed to load cookies",
+    "cookiesfrombrowser",
+    "unsupported browser",
+    "could not find browser",
+)
+
+#: JavaScript runtimes yt-dlp can use to solve YouTube's signature challenges.
+#: Without one, many formats are missing and playback randomly fails.
+_JS_RUNTIMES: Final = ("deno", "node", "bun", "quickjs")
+_JS_RUNTIME_EXECUTABLES: Final = {
+    "deno": ("deno",),
+    "node": ("node", "nodejs"),
+    "bun": ("bun",),
+    "quickjs": ("qjs", "quickjs"),
+}
+
+
+class CookieLoadError(ExtractionError):
+    """yt-dlp could not read cookies from the configured browser."""
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text or "")
+
+
+def is_cookie_error(message: str) -> bool:
+    lowered = strip_ansi(message).lower()
+    return any(token in lowered for token in _COOKIE_ERROR_TOKENS)
+
+
+def detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """Return a fresh ``js_runtimes`` mapping for yt-dlp (it mutates it)."""
+    return {name: {"path": path} for name, path in _find_js_runtimes()}
+
+
+@functools.cache
+def _find_js_runtimes() -> tuple[tuple[str, str], ...]:
+    """Locate JavaScript runtimes yt-dlp can use.
+
+    The app is frequently launched from a desktop entry whose ``PATH`` lacks
+    per-user install locations, so a few well-known directories (and the
+    virtualenv's own ``bin``, where the ``deno`` wheel installs) are probed too.
+    """
+    home = Path.home()
+    extra_dirs = [
+        Path(sys.executable).parent,
+        home / ".deno" / "bin",
+        home / ".bun" / "bin",
+        home / ".local" / "bin",
+        home / ".volta" / "bin",
+        Path("/usr/local/bin"),
+        Path("/opt/homebrew/bin"),
+    ]
+    bundled_deno: str | None = None
+    try:  # the ``deno`` wheel (pulled in by ``yt-dlp[deno]``) knows its binary
+        from deno import find_deno_bin
+
+        bundled_deno = find_deno_bin()
+    except Exception:
+        bundled_deno = None
+
+    found: list[tuple[str, str]] = []
+    for runtime in _JS_RUNTIMES:
+        for executable in _JS_RUNTIME_EXECUTABLES[runtime]:
+            path = shutil.which(executable)
+            if path is None and runtime == "deno" and bundled_deno:
+                path = bundled_deno if Path(bundled_deno).is_file() else None
+            if path is None:
+                for directory in extra_dirs:
+                    candidate = directory / executable
+                    if candidate.is_file():
+                        path = str(candidate)
+                        break
+            if path:
+                found.append((runtime, path))
+                break
+    return tuple(found)
+
+
+class YtDlpLogger:
+    """Routes yt-dlp output into our log file.
+
+    Without a logger yt-dlp writes errors straight to stderr even with
+    ``quiet`` set, which scribbles over the full-screen terminal UI.
+    """
+
+    def debug(self, message: str) -> None:
+        if not message.startswith("[debug] "):
+            _log.debug("yt-dlp: %s", strip_ansi(message))
+
+    def info(self, message: str) -> None:
+        _log.debug("yt-dlp: %s", strip_ansi(message))
+
+    def warning(self, message: str) -> None:
+        _log.debug("yt-dlp warning: %s", strip_ansi(message))
+
+    def error(self, message: str) -> None:
+        _log.debug("yt-dlp error: %s", strip_ansi(message))
+
+
+_YT_DLP_STALE_DAYS: Final = 90
+
+
+def yt_dlp_age_days() -> int | None:
+    """Days since the installed yt-dlp release (``None`` if unknown)."""
+    try:
+        from yt_dlp.version import __version__ as version
+    except Exception:
+        return None
+    try:
+        released = datetime.strptime(".".join(version.split(".")[:3]), "%Y.%m.%d")
+    except ValueError:
+        return None
+    return (datetime.now() - released).days
+
+
+def js_runtime_options() -> dict[str, Any]:
+    """yt-dlp options enabling YouTube's JavaScript challenge solver."""
+    runtimes = detect_js_runtimes()
+    if not runtimes:
+        return {}
+    return {"js_runtimes": runtimes}
+
+
 def extract_video_id(url: str) -> str | None:
     match = _VIDEO_ID_RE.search(url or "")
     return match.group(1) if match else None
@@ -92,8 +236,42 @@ class YouTubeClient:
         self._network = network
         self._cache = cache
         self._limiter = AsyncRateLimiter(rate=4.0, burst=6)
+        # Set once browser cookies fail to load, so every later request skips
+        # them instead of failing (and logging) over and over again.
+        self._browser_cookies_broken = False
+        self._cookie_file_broken = False
+        self._runtimes_logged = False
 
     # ------------------------------------------------------------- ydl opts --
+    @property
+    def cookies_active(self) -> bool:
+        """Whether requests are currently sent with sign-in cookies."""
+        return bool(
+            (self._config.cookies_file and not self._cookie_file_broken)
+            or (self._config.use_cookies_from_browser and not self._browser_cookies_broken)
+        )
+
+    def _runtime_options(self) -> dict[str, Any]:
+        runtimes = detect_js_runtimes()
+        if not self._runtimes_logged:
+            self._runtimes_logged = True
+            age = yt_dlp_age_days()
+            if age is not None and age > _YT_DLP_STALE_DAYS:
+                _log.warning(
+                    "yt-dlp is %d days old; YouTube playback often breaks with old "
+                    "releases. Update it (re-run install.sh, or "
+                    "'pip install -U \"yt-dlp[default,deno]\"' in the venv).",
+                    age,
+                )
+            if runtimes:
+                _log.debug("yt-dlp JavaScript runtimes: %s", ", ".join(runtimes))
+            else:
+                _log.warning(
+                    "No JavaScript runtime (deno/node/bun) found; some YouTube "
+                    "videos may fail to play. Install deno to fix this."
+                )
+        return js_runtime_options()
+
     def _options(self, **overrides: Any) -> dict[str, Any]:
         options: dict[str, Any] = {
             "quiet": True,
@@ -106,19 +284,56 @@ class YouTubeClient:
             "geo_bypass": self._config.geo_bypass,
             "nocheckcertificate": not self._network.verify_ssl,
             "extract_flat": False,
-            "http_headers": {"User-Agent": self._network.user_agent or USER_AGENT},
             "cachedir": False,
             "source_address": None,
+            "logger": YtDlpLogger(),
         }
+        # yt-dlp ships an up-to-date browser User-Agent and YouTube clients
+        # rely on it; only override when the user explicitly asked for one.
+        if self._network.user_agent:
+            options["http_headers"] = {"User-Agent": self._network.user_agent}
+        options.update(self._runtime_options())
         proxy = self._config.proxy or self._network.proxy
         if proxy:
             options["proxy"] = proxy
-        if self._config.cookies_file:
-            options["cookiefile"] = self._config.cookies_file
-        if self._config.use_cookies_from_browser:
+        if self._config.cookies_file and not self._cookie_file_broken:
+            cookie_path = Path(self._config.cookies_file).expanduser()
+            if cookie_path.is_file():
+                options["cookiefile"] = str(cookie_path)
+            else:
+                self._cookie_file_broken = True
+                _log.warning("Cookies file %s does not exist; ignoring it", cookie_path)
+        if self._config.use_cookies_from_browser and not self._browser_cookies_broken:
             options["cookiesfrombrowser"] = (self._config.use_cookies_from_browser,)
         options.update(overrides)
         return options
+
+    async def _extract(self, target: str, **overrides: Any) -> dict[str, Any]:
+        """Run yt-dlp off-thread, falling back to no cookies if they break.
+
+        A browser whose cookies cannot be read (missing ``secretstorage``
+        module, browser not installed, locked profile...) makes yt-dlp abort
+        *every* request.  That used to break search, trending and playback all
+        at once; now the cookies are dropped for the rest of the session and
+        the request is retried anonymously.
+        """
+        options = self._options(**overrides)
+        try:
+            return await run_blocking(self._extract_sync, target, options, pool="network")
+        except CookieLoadError as exc:
+            if not options.get("cookiesfrombrowser") and not options.get("cookiefile"):
+                raise
+            if options.get("cookiesfrombrowser"):
+                self._browser_cookies_broken = True
+            else:
+                self._cookie_file_broken = True
+            _log.warning(
+                "Could not load YouTube cookies (%s); continuing without them. "
+                "On Linux, Chrome-based browsers need the 'secretstorage' package.",
+                exc.message,
+            )
+            options = self._options(**overrides)
+            return await run_blocking(self._extract_sync, target, options, pool="network")
 
     # --------------------------------------------------------------- search --
     async def search(
@@ -149,15 +364,15 @@ class YouTubeClient:
         target = f"{prefix}{count}:{cleaned}{suffix}"
 
         async def _run() -> dict[str, Any]:
-            return await run_blocking(
-                self._extract_sync,
-                target,
-                self._options(extract_flat="in_playlist", skip_download=True),
-                pool="network",
-            )
+            return await self._extract(target, extract_flat="in_playlist", skip_download=True)
 
-        payload = await with_retry(_run, attempts=self._network.retries or 2,
-                                   retry_on=(ProviderError, OSError))
+        # Only transient extraction failures are worth retrying; "video
+        # unavailable" style errors would fail identically every time.
+        payload = await with_retry(
+            _run,
+            attempts=max(1, min(self._network.retries or 2, 3)),
+            retry_on=(ExtractionError, OSError),
+        )
         entries = payload.get("entries") or []
         music = scope is SearchScope.YOUTUBE_MUSIC
         results = [r for r in (self._entry_to_result(e, music=music) for e in entries)
@@ -180,20 +395,17 @@ class YouTubeClient:
                 return [SearchResult.from_dict(item) for item in cached]
 
         sources: list[str] = []
-        if self._config.cookies_file or self._config.use_cookies_from_browser:
+        if self.cookies_active:
             sources.append(_TRENDING_FEED_URL)
         sources.extend(_TRENDING_FALLBACKS)
 
         results: list[SearchResult] = []
         for source in sources:
             try:
-                payload = await run_blocking(
-                    self._extract_sync,
-                    source,
-                    self._options(extract_flat="in_playlist", playlistend=limit),
-                    pool="network",
+                payload = await self._extract(
+                    source, extract_flat="in_playlist", playlistend=limit
                 )
-            except ProviderError as exc:
+            except (ProviderError, OSError) as exc:
                 _log.debug("Trending source %s unavailable: %s", source, exc)
                 continue
             entries = (payload.get("entries") or [])[:limit]
@@ -212,13 +424,12 @@ class YouTubeClient:
     async def related(self, video_id: str, *, limit: int = 20) -> list[SearchResult]:
         """Recommendations derived from a video's mix playlist."""
         try:
-            payload = await run_blocking(
-                self._extract_sync,
+            payload = await self._extract(
                 f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}",
-                self._options(extract_flat="in_playlist", playlistend=limit + 1),
-                pool="network",
+                extract_flat="in_playlist",
+                playlistend=limit + 1,
             )
-        except ProviderError:
+        except (ProviderError, OSError):
             return []
         entries = (payload.get("entries") or [])[1 : limit + 1]
         return [r for r in (self._entry_to_result(e) for e in entries) if r is not None]
@@ -229,7 +440,7 @@ class YouTubeClient:
         video_id = extract_video_id(video_id_or_url) or video_id_or_url
         if use_cache:
             cached = await self._cache.get(NS_METADATA, video_id)
-            if cached:
+            if isinstance(cached, dict) and cached:
                 return cached
         url = (
             video_id_or_url
@@ -237,9 +448,7 @@ class YouTubeClient:
             else f"https://www.youtube.com/watch?v={video_id}"
         )
         await self._limiter.acquire()
-        payload = await run_blocking(
-            self._extract_sync, url, self._options(), pool="network"
-        )
+        payload = await self._extract(url)
         slim = self._slim_metadata(payload)
         await self._cache.set(NS_METADATA, video_id, slim)
         return slim
@@ -249,12 +458,22 @@ class YouTubeClient:
         selector = self._config.format_selector or self._format_selector()
         url = f"https://www.youtube.com/watch?v={video_id}"
         await self._limiter.acquire()
-        payload = await run_blocking(
-            self._extract_sync,
-            url,
-            self._options(format=selector, skip_download=True),
-            pool="network",
-        )
+        try:
+            payload = await self._extract(url, format=selector, skip_download=True)
+        except ExtractionError as exc:
+            # Signed-in requests use YouTube web clients that need a working
+            # JavaScript challenge solver; when that fails only storyboards
+            # are offered.  Anonymous clients usually still have audio.
+            lowered = exc.message.lower()
+            if not self.cookies_active or not (
+                "format is not available" in lowered or "only images" in lowered
+            ):
+                raise
+            _log.info("No audio formats for %s with cookies; retrying anonymously", video_id)
+            payload = await self._extract(
+                url, format=selector, skip_download=True, cookiefile=None,
+                cookiesfrombrowser=None,
+            )
         stream_url = payload.get("url")
         if not stream_url:
             formats = payload.get("formats") or []
@@ -284,12 +503,7 @@ class YouTubeClient:
         """Return ``(title, entries)`` for a playlist or channel URL."""
         maximum = limit or self._config.max_playlist_items
         await self._limiter.acquire()
-        payload = await run_blocking(
-            self._extract_sync,
-            url,
-            self._options(extract_flat="in_playlist", playlistend=maximum),
-            pool="network",
-        )
+        payload = await self._extract(url, extract_flat="in_playlist", playlistend=maximum)
         title = payload.get("title") or payload.get("uploader") or "Imported playlist"
         entries = payload.get("entries") or []
         results: list[SearchResult] = []
@@ -321,13 +535,35 @@ class YouTubeClient:
                 if info is None:
                     raise ExtractionError("yt-dlp returned no information")
                 return ydl.sanitize_info(info)  # type: ignore[no-any-return]
+        except KobramusicError:
+            raise
         except YTGeo as exc:
-            raise GeoRestrictedError(str(exc), cause=exc) from exc
+            raise GeoRestrictedError(_first_line(str(exc)), cause=exc) from exc
         except (YTDownloadError, ExtractorError) as exc:
-            message = str(exc)
+            message = strip_ansi(str(exc))
             lowered = message.lower()
+            if is_cookie_error(message):
+                raise CookieLoadError(_first_line(message), cause=exc) from exc
             if "429" in lowered or "too many requests" in lowered:
                 raise RateLimitedError("YouTube is rate limiting requests", cause=exc) from exc
+            if "not a bot" in lowered:
+                raise MediaUnavailableError(
+                    "YouTube wants to confirm you're not a bot",
+                    hint=(
+                        "Set youtube.use_cookies_from_browser to a browser where you are "
+                        "logged into YouTube, then try again."
+                    ),
+                    cause=exc,
+                ) from exc
+            if "sign in" in lowered or ("age" in lowered and "confirm" in lowered):
+                raise MediaUnavailableError(
+                    "This video requires sign-in",
+                    hint=(
+                        "Set youtube.use_cookies_from_browser to a browser where you are "
+                        "logged into YouTube."
+                    ),
+                    cause=exc,
+                ) from exc
             if any(
                 token in lowered
                 for token in ("private video", "removed", "unavailable", "deleted", "terminated")
@@ -337,15 +573,11 @@ class YouTubeClient:
                     hint="It may have been deleted or made private.",
                     cause=exc,
                 ) from exc
-            if "sign in" in lowered or ("age" in lowered and "confirm" in lowered):
-                raise MediaUnavailableError(
-                    "This video requires sign-in",
-                    hint="Set youtube.use_cookies_from_browser in your config.",
-                    cause=exc,
-                ) from exc
             raise ExtractionError(_first_line(message), cause=exc) from exc
         except Exception as exc:  # pragma: no cover - defensive
-            raise ProviderError(f"yt-dlp failed: {exc}", cause=exc) from exc
+            if is_cookie_error(str(exc)):
+                raise CookieLoadError(_first_line(str(exc)), cause=exc) from exc
+            raise ProviderError(f"yt-dlp failed: {_first_line(str(exc))}", cause=exc) from exc
 
     @staticmethod
     def _slim_metadata(payload: dict[str, Any]) -> dict[str, Any]:
@@ -493,5 +725,5 @@ def _as_float(value: Any) -> float | None:
 
 
 def _first_line(message: str) -> str:
-    cleaned = message.replace("ERROR: ", "").strip()
+    cleaned = strip_ansi(message).replace("ERROR:", "").strip()
     return cleaned.splitlines()[0][:200] if cleaned else "Extraction failed"

@@ -112,11 +112,17 @@ Settings. Try `output_device = "auto"`.
 
 **YouTube playback fails with "Sign in to confirm"**
 Set `youtube.use_cookies_from_browser = "firefox"` (or `chrome`, `chromium`,
-`edge`, `brave`, `safari`) so yt-dlp can reuse your session.
+`edge`, `brave`, `safari`) so yt-dlp can reuse your session. On Linux,
+Chromium-based browsers need the `secretstorage` package (installed
+automatically) to decrypt their cookies; if the cookies still cannot be read,
+Kobramusic logs a warning and carries on without them.
 
-**yt-dlp errors on previously working videos**
-Upgrade it: `pip install -U yt-dlp`. YouTube changes frequently and yt-dlp
-ships fixes weekly.
+**yt-dlp errors on previously working videos / tracks skip with "could not be opened"**
+Upgrade it inside Kobramusic's virtualenv:
+`.venv/bin/pip install -U "yt-dlp[default,deno]"` (re-running `install.sh`
+does this too). YouTube changes frequently and yt-dlp ships fixes weekly. The
+`deno` extra provides the JavaScript runtime yt-dlp needs to unlock YouTube's
+audio streams; without it many videos only offer storyboard images.
 
 **Broken artwork or garbled output**
 Set `ui.artwork_protocol = "blocks"` (or `"ascii"`) and

@@ -54,6 +54,9 @@ class SearchView(Vertical):
         self.focus_input()
 
     def on_unmount(self) -> None:
+        self._cancel_search()
+
+    def _cancel_search(self) -> None:
         self._debouncer.cancel()
         if self._inflight is not None and not self._inflight.done():
             self._inflight.cancel()
@@ -80,6 +83,7 @@ class SearchView(Vertical):
             query = self.query_one("#search-input", Input).value.strip()
         except Exception:  # pragma: no cover
             return self.scope
+        self._cancel_search()
         if query:
             self._debouncer.trigger(query)
         return self.scope
@@ -88,12 +92,10 @@ class SearchView(Vertical):
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id != "search-input":
             return
+        self._cancel_search()
         value = event.value.strip()
+        self.query_one("#search-results", ResultTable).set_results([])
         if not value:
-            try:
-                self.query_one("#search-results", ResultTable).set_results([])
-            except Exception:  # pragma: no cover
-                return
             self._status("")
             return
         self._status(f"Searching {self.scope.label.lower()}…")

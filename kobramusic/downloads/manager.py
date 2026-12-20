@@ -33,6 +33,12 @@ from kobramusic.utils.async_utils import CancellationToken, TaskRegistry, run_bl
 from kobramusic.utils.logging import get_logger
 from kobramusic.utils.paths import unique_path
 from kobramusic.utils.text import sanitize_filename
+from kobramusic.youtube.client import (
+    YtDlpLogger,
+    is_cookie_error,
+    js_runtime_options,
+    strip_ansi,
+)
 
 _log = get_logger("downloads.manager")
 
@@ -272,12 +278,14 @@ class DownloadManager:
             "geo_bypass": self._config.youtube.geo_bypass,
             "format": self._format_selector(job.fmt),
             "postprocessors": self._postprocessors(job.fmt),
+            "logger": YtDlpLogger(),
         }
         proxy = self._config.youtube.proxy or self._config.network.proxy
         if proxy:
             options["proxy"] = proxy
+        options.update(js_runtime_options())
         if self._config.youtube.cookies_file:
-            options["cookiefile"] = self._config.youtube.cookies_file
+            options["cookiefile"] = str(Path(self._config.youtube.cookies_file).expanduser())
         if self._config.youtube.use_cookies_from_browser:
             options["cookiesfrombrowser"] = (self._config.youtube.use_cookies_from_browser,)
         if self._config.youtube.sponsorblock:
@@ -285,13 +293,28 @@ class DownloadManager:
                 0, {"key": "SponsorBlock", "categories": ["music_offtopic"]}
             )
 
-        try:
-            with yt_dlp.YoutubeDL(options) as ydl:
+        def run(opts: dict[str, Any]) -> None:
+            with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([job.url])
+
+        try:
+            try:
+                run(options)
+            except YTDownloadError as exc:
+                has_cookies = "cookiefile" in options or "cookiesfrombrowser" in options
+                if not (has_cookies and is_cookie_error(str(exc))):
+                    raise
+                # Unreadable browser cookies abort every request; retry
+                # anonymously rather than failing the download outright.
+                _log.warning("Could not load YouTube cookies; downloading without them")
+                options.pop("cookiefile", None)
+                options.pop("cookiesfrombrowser", None)
+                run(options)
         except DownloadCancelled:
             raise
         except YTDownloadError as exc:
-            raise DownloadError(str(exc).replace("ERROR: ", "")[:200], cause=exc) from exc
+            message = strip_ansi(str(exc)).replace("ERROR:", "").strip()
+            raise DownloadError(message[:200], cause=exc) from exc
 
         produced = self._locate_output(stem, job.fmt)
         if produced is None:

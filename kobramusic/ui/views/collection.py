@@ -187,13 +187,18 @@ class PlaylistsView(Vertical):
             return
         list_view = self.query_one("#playlist-list", ListView)
         await list_view.clear()
-        for playlist in self._playlists:
-            label = f"{playlist.kind.icon} {ellipsize(playlist.name, 24)}"
-            list_view.append(ListItem(Static(label)))
+        # Await the mount so setting ``index`` below refers to real children
+        # (otherwise it is clamped away and nothing is selected).
+        await list_view.extend(
+            ListItem(Static(f"{playlist.kind.icon} {ellipsize(playlist.name, 24)}"))
+            for playlist in self._playlists
+        )
         if self._playlists:
             list_view.index = 0
             await self.show_playlist(self._playlists[0])
         else:
+            self._tracks = []
+            self.query_one("#playlist-tracks", TrackTable).set_tracks([])
             self.query_one("#playlist-title", Static).update("No playlists yet")
             self.query_one("#playlist-subtitle", Static).update(
                 Text("Press ctrl+a on a track, or import an M3U file.", style="dim")

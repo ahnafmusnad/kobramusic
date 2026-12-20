@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import VerticalScroll
@@ -42,10 +44,15 @@ class HomeView(VerticalScroll):
         if self._loaded and not force:
             return
         self._loaded = True
-        await self._load_suggested()
-        await self._load_trending(force=force)
+        suggested, trending = await asyncio.gather(
+            self._load_suggested(), self._load_trending(force=force)
+        )
+        # Started offline (or YouTube hiccuped)?  Try again next time the view
+        # is shown instead of leaving the sections empty for the whole session.
+        if not (suggested or trending):
+            self._loaded = False
 
-    async def _load_suggested(self) -> None:
+    async def _load_suggested(self) -> bool:
         try:
             suggested = await self.services.search.suggest(limit=8)
         except Exception as exc:  # pragma: no cover - network hiccup
@@ -56,19 +63,26 @@ class HomeView(VerticalScroll):
         if not suggested:
             header.display = False
             table.display = False
-            return
+            return False
         header.display = True
         table.display = True
         table.set_results(suggested)
+        return True
 
-    async def _load_trending(self, *, force: bool = False) -> None:
+    async def _load_trending(self, *, force: bool = False) -> bool:
         table = self.query_one("#home-trending", ResultTable)
-        if not self.services.config.youtube.enabled:
-            table.display = False
-            return
+        header = self.query_one("#home-trending-header", Static)
+        enabled = self.services.config.youtube.enabled
+        table.display = enabled
+        header.display = enabled
+        if not enabled:
+            return True
+        header.update("Trending on YouTube · Loading…")
         try:
             results = await self.services.youtube.trending(limit=12, force=force)
         except Exception as exc:
-            _log.debug("Trending unavailable: %s", exc)
+            _log.warning("Trending unavailable: %s", exc)
             results = []
         table.set_results(results)
+        header.update("Trending on YouTube" if results else "Trending on YouTube · Unavailable")
+        return bool(results)

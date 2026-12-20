@@ -163,7 +163,9 @@ _SEARCH_ACTIONS = frozenset(
 #: Vim-flavoured defaults.  Keys use Textual's naming scheme.
 DEFAULT_BINDINGS: dict[Action, tuple[str, ...]] = {
     Action.PLAY_PAUSE: ("space", "p"),
-    Action.PLAY: ("enter",),
+    # No default key: Enter already activates the highlighted row, and
+    # binding it to "play" as well fired both actions on every row selection.
+    Action.PLAY: (),
     Action.STOP: ("ctrl+s",),
     Action.NEXT_TRACK: ("n", ">"),
     Action.PREVIOUS_TRACK: ("b", "<"),
@@ -314,6 +316,13 @@ class KeyMap:
                 continue
             if keys:
                 bindings[action] = keys
+        # Keymaps written by older versions bound Enter to both "play" and
+        # "activate"; the extra "play" made Enter on a row resume/skip the old
+        # track while the selected one was starting.
+        if bindings.get(Action.PLAY) == ("enter",) and "enter" in bindings.get(
+            Action.ACTIVATE, ()
+        ):
+            bindings[Action.PLAY] = ()
         return cls(bindings=bindings)
 
 

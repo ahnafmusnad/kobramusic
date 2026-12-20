@@ -10,6 +10,7 @@ from kobramusic.models.search import SearchResponse, SearchResult, SearchResultK
 from kobramusic.models.track import TrackSource
 from kobramusic.services import Services
 from kobramusic.ui.app import KobramusicApp
+from kobramusic.utils.paths import make_paths
 
 
 def _response(query: str) -> SearchResponse:
@@ -27,14 +28,15 @@ def _response(query: str) -> SearchResponse:
 
 
 @pytest.mark.asyncio
-async def test_enter_then_space_keeps_view_mounted():
+async def test_enter_then_space_keeps_view_mounted(tmp_path):
     """Enter triggers an immediate search; space triggers a debounced one.
 
     Regression: awaiting ``_run_search`` directly from ``on_input_submitted``
     captured the widget's message-pump task as ``_inflight``; the next search
     then cancelled the pump, unmounting the view from the ContentSwitcher.
     """
-    services = await Services.create()
+    # Never touch the real user profile (config, database, audio device).
+    services = await Services.create(paths=make_paths(tmp_path), backend="null")
     app = KobramusicApp(services)
 
     async def wait_for_rows(pilot, view, deadline=5.0):
@@ -73,4 +75,24 @@ async def test_enter_then_space_keeps_view_mounted():
         assert "view-search" in switcher._nodes._nodes_by_id
         assert view._running, "message pump must not have been cancelled"
 
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_search(query, **kw):
+            started.set()
+            await release.wait()
+            return _response(query)
+
+        view.services.search.search = slow_search
+        box.value = "slow query"
+        await pilot.pause()
+        await pilot.press("enter")
+        await asyncio.wait_for(started.wait(), timeout=2)
+        box.value = ""
+        await pilot.pause()
+        release.set()
+        await pilot.pause()
+        assert not view.query_one("#search-results").results
+
+    app.detach()
     await services.shutdown()

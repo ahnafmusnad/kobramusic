@@ -308,6 +308,10 @@ if [ -n "$EXTRAS" ]; then
 else
     python -m pip install -e .
 fi
+# YouTube changes constantly and an outdated yt-dlp is the most common reason
+# streams stop playing, so always pull the latest release on (re)install.
+say "Updating yt-dlp..."
+python -m pip install --upgrade "yt-dlp[default,deno]" || warn "Could not update yt-dlp"
 
 # -- Launcher + desktop entry -----------------------------------------------
 if [ "$INSTALL_SHORTCUTS" = 1 ]; then

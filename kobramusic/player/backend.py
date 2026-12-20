@@ -199,7 +199,12 @@ class MpvBackend(AudioBackend):
             ) from exc
 
         self._install_observers()
-        self._apply_audio_filter()
+        try:
+            self._apply_audio_filter()
+        except Exception as exc:  # pragma: no cover - depends on the host mpv build
+            # A missing lavfi filter only costs us the visualiser/equaliser;
+            # it must never prevent audio from playing.
+            _log.warning("Audio filter chain rejected by mpv: %s", exc)
         self.set_volume(playback.volume)
         self.set_mute(playback.muted)
         self.set_speed(playback.speed)
@@ -269,7 +274,7 @@ class MpvBackend(AudioBackend):
                 self.emit(
                     BackendEvent(
                         BackendEventType.ERROR,
-                        message="Playback failed — the media could not be decoded",
+                        message="Playback failed — the media could not be opened or decoded",
                     )
                 )
             else:
@@ -278,6 +283,18 @@ class MpvBackend(AudioBackend):
         @mpv_player.event_callback("file-loaded")
         def _on_loaded(_event: Any) -> None:
             self._loading = False
+            # The duration observer may have fired (and been ignored) while the
+            # file was still loading, so pick the value up here as well.
+            try:
+                duration = mpv_player.duration
+            except Exception:  # pragma: no cover
+                duration = None
+            if isinstance(duration, (int, float)) and duration > 0:
+                self._duration = float(duration)
+            pending = self._pending_seek
+            if pending is not None:
+                self._pending_seek = None
+                self.seek(pending)
             self.emit(
                 BackendEvent(
                     BackendEventType.STARTED,
@@ -419,7 +436,9 @@ class MpvBackend(AudioBackend):
 
         filters: list[str] = []
         if enabled and any(abs(gain) > 0.01 for gain in bands):
-            frequencies = AudioConfig.BAND_FREQUENCIES
+            # Read from the instance: on a slots dataclass the class attribute
+            # is a member descriptor, not the tuple of frequencies.
+            frequencies = self._audio.BAND_FREQUENCIES
             segments = [
                 f"c0 f={freq} w={max(freq * 0.7, 20):.0f} g={gain:.1f} t=0|"
                 f"c1 f={freq} w={max(freq * 0.7, 20):.0f} g={gain:.1f} t=0"
@@ -428,7 +447,9 @@ class MpvBackend(AudioBackend):
             ]
             if segments:
                 filters.append(f"lavfi=[anequalizer={'|'.join(segments)}]")
-        filters.append("@level:lavfi=[astats=metadata=1]")
+        # reset=1 makes astats report per-frame levels instead of cumulative
+        # ones, otherwise the visualiser freezes at the loudest peak so far.
+        filters.append("@level:lavfi=[astats=metadata=1:reset=1]")
         self._mpv.af = ",".join(filters)
 
     def available_devices(self) -> list[tuple[str, str]]:

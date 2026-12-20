@@ -87,6 +87,7 @@ class KobramusicApplication:
         try:
             await app.run_async()
         finally:
+            app.detach()
             await self.stop()
         return 0
 
